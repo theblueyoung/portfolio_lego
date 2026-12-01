@@ -42,7 +42,10 @@ const CLIMB = {
   cling: 3, // seconds of holding still on the wall before slipping off
   cooldown: 0.45, // no re-grab right after leaving a wall
 };
-/** Edge balance: walking up to a drop stops at the brink instead of stepping straight off. */
+/**
+ * Edge balance: walking up to the base's outer edge over the void stops at the brink instead of stepping straight
+ * off. Only there: letter edges and the step between tiers keep the ordinary walk / jump / fall / hang flow.
+ */
 const BALANCE = {
   probe: 0.5, // look this far ahead of the capsule centre for the drop (toes about 0.15 from the edge)
   hold: 0.7, // seconds of pushing outward before the character steps off
@@ -128,6 +131,14 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     return hit ? hit.timeOfImpact : null;
   };
   const hasTop = (x: number, z: number, top: number) => probe(x, top + 0.3, z, 0.6) !== null;
+  /** Is the surface under (x, y, z) one of the letters (rather than the base)? */
+  const onLetter = (x: number, y: number, z: number) => {
+    ray.origin.x = x;
+    ray.origin.y = y;
+    ray.origin.z = z;
+    const hit = world.castRay(ray, FEET + 0.1, true, undefined, undefined, undefined, body.current ?? undefined);
+    return !!(hit && (hit.collider.parent()?.userData as { letter?: boolean } | undefined)?.letter);
+  };
   /** Highest surface under (x, z) within 6 m above y: the top of a wall we're climbing. */
   const topAbove = (x: number, z: number, y: number) => {
     const d = probe(x, y + 6, z, 7);
@@ -337,8 +348,11 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     balanceCooldown.current -= dt;
     if (!grounded || seated) balance.current = null;
     else if (!balance.current && moving && balanceCooldown.current <= 0) {
-      const drop = probe(p.x + dir.x * BALANCE.probe, p.y, p.z + dir.z * BALANCE.probe, FEET + 0.5) === null;
-      if (drop) balance.current = { out: dir.clone(), push: 0, idle: 0 };
+      const ax = p.x + dir.x * BALANCE.probe;
+      const az = p.z + dir.z * BALANCE.probe;
+      // standing on the base, and past the toes there's nothing at all below: a real cliff into the void
+      const cliff = probe(ax, p.y, az, FEET + 0.5) === null && probe(ax, p.y - FEET - 0.05, az, LEDGE.voidDepth) === null;
+      if (cliff && !onLetter(p.x, p.y, p.z)) balance.current = { out: dir.clone(), push: 0, idle: 0 };
     }
     const bal = balance.current;
     if (bal) {
