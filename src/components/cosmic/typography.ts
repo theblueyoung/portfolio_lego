@@ -1,10 +1,8 @@
 import * as THREE from "three";
 import { FontLoader, type FontData } from "three/examples/jsm/loaders/FontLoader.js";
 import { TextGeometry } from "three/examples/jsm/geometries/TextGeometry.js";
-// Both fonts are SIL OFL, converted to typeface JSON with only the glyphs used here (see fonts/LICENSE-*.txt).
-// Adding a new character to the text means re-running the conversion for that font.
+// Anton (SIL OFL, see fonts/LICENSE-anton-OFL.txt), converted to typeface JSON: A–Z, digits and basic punctuation.
 import antonJson from "./fonts/anton_regular.typeface.json";
-import hangulJson from "./fonts/blackhansans_subset.typeface.json";
 
 type V3 = [number, number, number];
 export type Zone = "PLAN" | "SECTION" | "ELEVATION" | "FLOOR";
@@ -15,32 +13,63 @@ export const PLINTH_TOP = 3.0;
 const PILLAR_FACE_X = -2.4; // the corner pillar's front face; section + elevation text stand on this plane
 const BACK_X = -7;
 /** Room around the type, scaled up so the character never disappears behind a letter in the diagonal view. */
-const SPACING = 1.3; // glyph advance multiplier inside a word: letters sit close and read as one solid piece
-const WORD_SPACING = 4.7; // spaces open up more, so the gap between words stays as wide as before
+/**
+ * Letters are set edge to edge with a fixed clear gap, so every pair of neighbours leaves a corridor the
+ * character (0.7 wide) can walk through; spaces between words open wider.
+ */
+const LETTER_GAP = 1.2;
+const WORD_GAP = 3.4;
 const PLAN_START = 3; // first plan letter, x
 const PLAN_HALF = { lower: 9, upper: 6.8 }; // tier half-widths across the plan (z)
 const SECTION_START = 10; // section text ends this far along +z, clear of the plan base
 const SECTION_FRONT = { lower: 6.6, upper: 4 }; // tier extent toward +x in front of the standing letters
 const PILLAR_Z = { min: -6, max: PLAN_HALF.upper };
+/** How tall the flat letters stand: one plain jump (peak ≈1.8) clears it with room to land. */
+export const LETTER_HEIGHT = 1.4;
+/** Cap height of all three lines: big enough to read at the widest view. */
+const TYPE_SIZE = 3.9;
+
+export type Theme = "DAY" | "NIGHT";
+export type Surface = "baseLower" | "baseUpper" | "wall";
 
 /**
- * Dark value scale: every level reads apart from the one it sits on.
- * floor < lower tier < upper tier < letter sides, plus grey hairline edges and bright letter tops that carry the text.
+ * Two moods for the same architecture. Each level reads apart from the one it sits on, and the letters are
+ * tone-on-tone: a top and a wall from one colour family, split by a fine edge line.
  */
-export const TONE = {
-  floor: "#0a0c10",
-  grid: "#262b35",
-  baseLower: "#13161c",
-  baseUpper: "#191d25",
-  wall: "#161a21",
-  edge: "#383f4c",
-  letterSide: "#222732",
-  letterTop: "#f2f4f8",
+export const PALETTE: Record<
+  Theme,
+  { floor: string; grid: string; edge: string; letterTop: string; letterSide: string; letterEdge: string } & Record<Surface, string>
+> = {
+  DAY: {
+    floor: "#e3e6eb",
+    grid: "#b0b7c0",
+    baseLower: "#d8dce2",
+    baseUpper: "#eaecef",
+    wall: "#e0e3e8",
+    edge: "#7a828c",
+    letterTop: "#111317",
+    letterSide: "#a5acb7", // light-to-mid grey: clearly off the pale floor and the black tops, never heavy
+    letterEdge: "#7b8390",
+  },
+  NIGHT: {
+    floor: "#0a0c10",
+    grid: "#262b35",
+    baseLower: "#13161c",
+    baseUpper: "#191d25",
+    wall: "#161a21",
+    edge: "#383f4c",
+    letterTop: "#f4f6fa",
+    letterSide: "#c2c9d4",
+    letterEdge: "#8e96a4",
+  },
 };
+
+/** Local time decides the mood: 06:00–18:00 is day, the rest is night. */
+export const themeAt = (hour: number): Theme => (hour >= 6 && hour < 18 ? "DAY" : "NIGHT");
 /** Heights of the surfaces things rest on (contact shadows are laid on each). */
 export const LEVELS = { floor: 0, lowerTier: TIER, upperTier: PLINTH_TOP };
 
-const FONTS = { anton: antonJson, hangul: hangulJson };
+const FONTS = { anton: antonJson };
 
 /**
  * One block per drawing axis. `read` is the reading direction, `up` the glyph-up direction;
@@ -56,16 +85,16 @@ const SPECS: {
   up: V3;
   anchor: (w: number, h: number) => V3;
 }[] = [
-  // main sentence: lies flat on the plan base, reads along +x, charcoal face up
-  { zone: "PLAN", text: "UX UI AND INTERACTION", font: "anton", size: 3.4, depth: 1.6, read: [1, 0, 0], up: [0, 0, -1], anchor: (_w, h) => [PLAN_START, PLINTH_TOP, h / 2] },
+  // lies flat on the plan base, reads along +x, cap face up
+  { zone: "PLAN", text: "CRAFTING INTERACTION", font: "anton", size: TYPE_SIZE, depth: LETTER_HEIGHT, read: [1, 0, 0], up: [0, 0, -1], anchor: (_w, h) => [PLAN_START, PLINTH_TOP, h / 2] },
   // crossing sentence: stands on the section base, reads toward the corner (-z)
-  { zone: "SECTION", text: "무궁화 삼천리", font: "hangul", size: 3.8, depth: 1.4, read: [0, 0, -1], up: [0, 1, 0], anchor: (w) => [PILLAR_FACE_X, PLINTH_TOP, SECTION_START + w] },
+  { zone: "SECTION", text: "OBSERVING HUMANS", font: "anton", size: TYPE_SIZE, depth: 1.4, read: [0, 0, -1], up: [0, 1, 0], anchor: (w) => [PILLAR_FACE_X, PLINTH_TOP, SECTION_START + w] },
   // name: climbs the corner pillar, reads upward
   {
     zone: "ELEVATION",
     text: "YOOYOUNG JEON",
     font: "anton",
-    size: 3.4,
+    size: TYPE_SIZE,
     depth: 1.4,
     read: [0, 1, 0],
     up: [0, 0, 1],
@@ -77,7 +106,9 @@ const SPECS: {
 const SEAT = { char: "E", occurrence: 1 };
 
 /** One letter: its own geometry and collider, offset along the reading direction inside its block. */
-export type Glyph = { geometry: THREE.BufferGeometry; offset: number };
+export type Glyph = { geometry: THREE.BufferGeometry; offset: number; outlines: THREE.Vector2[][] };
+/** A collider box in the glyph's local frame: centre and half extents, extruded through the letter's depth. */
+export type Solid = { x: number; y: number; hx: number; hy: number };
 export type TextBlock = {
   zone: Zone;
   glyphs: Glyph[];
@@ -85,8 +116,11 @@ export type TextBlock = {
   rotation: THREE.Euler;
   width: number; // along the reading direction
   height: number; // glyph height
+  depth: number; // extrusion
+  solids: Solid[]; // collider boxes for the whole line, in the block's local frame
+  climbable: boolean; // letters standing against a wall can be climbed; ones lying on the floor cannot
 };
-export type Box = { min: V3; max: V3; tone: string };
+export type Box = { min: V3; max: V3; surface: Surface };
 export type Layout = {
   blocks: TextBlock[];
   plinths: Box[];
@@ -104,27 +138,27 @@ export function getLayout(): Layout {
   const loader = new FontLoader();
   const fonts = {
     anton: loader.parse(FONTS.anton as unknown as FontData),
-    hangul: loader.parse(FONTS.hangul as unknown as FontData),
   };
 
   const measured = SPECS.map((spec) => {
     const font = fonts[spec.font];
-    const scale = spec.size / font.data.resolution;
     // lay letters out one by one so spacing is ours to set (TextGeometry has no letter-spacing)
     const glyphs: (Glyph & { center: number })[] = [];
     const bounds = new THREE.Box3();
-    let advance = 0;
+    let cursor = 0; // where the next letter's left edge goes
     for (const ch of spec.text) {
-      const data = font.data.glyphs[ch];
-      if (ch.trim()) {
-        // groups: 0 = caps (charcoal faces), 1 = extruded sides
-        const geometry = new TextGeometry(ch, { font, size: spec.size, depth: spec.depth, curveSegments: 6, bevelEnabled: false });
-        geometry.computeBoundingBox();
-        const b = geometry.boundingBox!;
-        bounds.expandByPoint(new THREE.Vector3(advance + b.min.x, b.min.y, 0)).expandByPoint(new THREE.Vector3(advance + b.max.x, b.max.y, 0));
-        glyphs.push({ geometry, offset: advance, center: advance + ((data.x_min + data.x_max) / 2) * scale });
+      if (!ch.trim()) {
+        cursor += WORD_GAP - LETTER_GAP;
+        continue;
       }
-      advance += data.ha * scale * (ch.trim() ? SPACING : WORD_SPACING);
+      // groups: 0 = caps (charcoal faces), 1 = extruded sides
+      const geometry = new TextGeometry(ch, { font, size: spec.size, depth: spec.depth, curveSegments: 6, bevelEnabled: false });
+      geometry.computeBoundingBox();
+      const b = geometry.boundingBox!;
+      const offset = cursor - b.min.x;
+      bounds.expandByPoint(new THREE.Vector3(offset + b.min.x, b.min.y, 0)).expandByPoint(new THREE.Vector3(offset + b.max.x, b.max.y, 0));
+      glyphs.push({ geometry, offset, center: offset + (b.min.x + b.max.x) / 2, outlines: font.generateShapes(ch, spec.size).map((shape) => shape.getPoints(8)) });
+      cursor = offset + b.max.x + LETTER_GAP;
     }
     // shift so the block's local origin is its bottom-left corner
     for (const g of glyphs) {
@@ -145,6 +179,10 @@ export function getLayout(): Layout {
       rotation: new THREE.Euler().setFromRotationMatrix(basis),
       width,
       height,
+      depth: spec.depth,
+      // sealed letter by letter: holes inside a letter close up, the corridors between letters stay open
+      solids: glyphs.flatMap((g) => solidsFor(g.outlines.map((poly) => poly.map((pt) => new THREE.Vector2(pt.x + g.offset, pt.y - bounds.min.y))))),
+      climbable: spec.zone !== "PLAN",
     };
     return { spec, glyphs, baseline: bounds.min.y, block };
   });
@@ -156,14 +194,14 @@ export function getLayout(): Layout {
 
   const plinths: Box[] = [
     // plan: two stepped tiers running along +x
-    { min: [BACK_X, 0, -PLAN_HALF.lower], max: [planEnd + 7, TIER, PLAN_HALF.lower], tone: TONE.baseLower },
-    { min: [BACK_X, TIER, -PLAN_HALF.upper], max: [planEnd + 5.5, PLINTH_TOP, PLAN_HALF.upper], tone: TONE.baseUpper },
+    { min: [BACK_X, 0, -PLAN_HALF.lower], max: [planEnd + 7, TIER, PLAN_HALF.lower], surface: "baseLower" },
+    { min: [BACK_X, TIER, -PLAN_HALF.upper], max: [planEnd + 5.5, PLINTH_TOP, PLAN_HALF.upper], surface: "baseUpper" },
     // section: two tiers along +z, plus a backing panel behind the standing letters
-    { min: [BACK_X, 0, PLAN_HALF.lower], max: [SECTION_FRONT.lower, TIER, sectionEnd + 5.5], tone: TONE.baseLower },
-    { min: [BACK_X, TIER, PLAN_HALF.upper], max: [SECTION_FRONT.upper, PLINTH_TOP, sectionEnd + 4], tone: TONE.baseUpper },
-    { min: [BACK_X, PLINTH_TOP, PLAN_HALF.upper], max: [PILLAR_FACE_X, PLINTH_TOP + section.height + 1.2, sectionEnd + 4], tone: TONE.wall },
+    { min: [BACK_X, 0, PLAN_HALF.lower], max: [SECTION_FRONT.lower, TIER, sectionEnd + 5.5], surface: "baseLower" },
+    { min: [BACK_X, TIER, PLAN_HALF.upper], max: [SECTION_FRONT.upper, PLINTH_TOP, sectionEnd + 4], surface: "baseUpper" },
+    { min: [BACK_X, PLINTH_TOP, PLAN_HALF.upper], max: [PILLAR_FACE_X, PLINTH_TOP + section.height + 1.2, sectionEnd + 4], surface: "wall" },
     // corner pillar carrying the elevation text
-    { min: [BACK_X, PLINTH_TOP, PILLAR_Z.min], max: [PILLAR_FACE_X, elevationTop + 3, PILLAR_Z.max], tone: TONE.wall },
+    { min: [BACK_X, PLINTH_TOP, PILLAR_Z.min], max: [PILLAR_FACE_X, elevationTop + 3, PILLAR_Z.max], surface: "wall" },
   ];
 
   const labels: Layout["labels"] = [
@@ -174,7 +212,7 @@ export function getLayout(): Layout {
 
   const bounds = new THREE.Box3();
   for (const p of plinths) bounds.expandByPoint(new THREE.Vector3(...p.min)).expandByPoint(new THREE.Vector3(...p.max));
-  const center = bounds.getCenter(new THREE.Vector3()).setY(elevationTop * 0.32);
+  const center = bounds.getCenter(new THREE.Vector3()).setY(elevationTop * 0.56);
 
   // seat: on top of the chosen plan letter, just inside its front (+z) edge, facing out over the drop
   const planText = measured[0].spec.text.replace(/\s/g, "");
@@ -187,6 +225,62 @@ export function getLayout(): Layout {
   const extent = { min: bounds.min.toArray() as V3, max: bounds.max.toArray() as V3 };
   cache = { blocks, plinths, labels, center, extent, seat };
   return cache;
+}
+
+const CELL = 0.2; // collider grid: fine enough that the boxes hug each letter's outline
+const SEAL = 3; // cells (0.6 m): gaps and notches narrower than twice this are filled in
+
+/**
+ * Solid cuboids for one letter. The outline is sampled on a grid, then closed (grown and shrunk back by SEAL
+ * cells) so counters and narrow notches (O, A, R, D, the arms of E…) become solid — nothing the character could
+ * drop into and get wedged in. The filled cells are merged into as few rectangles as possible.
+ */
+function solidsFor(outlines: THREE.Vector2[][]): Solid[] {
+  const pts = outlines.flat();
+  const minX = Math.min(...pts.map((p) => p.x)) - SEAL * CELL;
+  const minY = Math.min(...pts.map((p) => p.y)) - SEAL * CELL;
+  const nx = Math.ceil((Math.max(...pts.map((p) => p.x)) + SEAL * CELL - minX) / CELL);
+  const ny = Math.ceil((Math.max(...pts.map((p) => p.y)) + SEAL * CELL - minY) / CELL);
+  // even-odd over every contour: holes stay holes here, closing fills them
+  const inside = (x: number, y: number) => {
+    let hit = false;
+    for (const poly of outlines) {
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i];
+        const b = poly[j];
+        if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) hit = !hit;
+      }
+    }
+    return hit;
+  };
+  let grid = Array.from({ length: ny }, (_, j) => Array.from({ length: nx }, (_, i) => inside(minX + (i + 0.5) * CELL, minY + (j + 0.5) * CELL)));
+  const morph = (src: boolean[][], grow: boolean) =>
+    src.map((row, j) =>
+      row.map((_, i) => {
+        for (let dj = -SEAL; dj <= SEAL; dj++)
+          for (let di = -SEAL; di <= SEAL; di++) {
+            const v = src[j + dj]?.[i + di] ?? false;
+            if (grow ? v : !v) return grow;
+          }
+        return !grow;
+      })
+    );
+  grid = morph(morph(grid, true), false);
+
+  // greedy rectangles: grow right along the row, then up while the whole span stays filled
+  const solids: Solid[] = [];
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      if (!grid[j][i]) continue;
+      let w = 1;
+      while (i + w < nx && grid[j][i + w]) w++;
+      let h = 1;
+      while (j + h < ny && grid[j + h].slice(i, i + w).every(Boolean)) h++;
+      for (let y = j; y < j + h; y++) for (let x = i; x < i + w; x++) grid[y][x] = false;
+      solids.push({ x: minX + (i + w / 2) * CELL, y: minY + (j + h / 2) * CELL, hx: (w * CELL) / 2, hy: (h * CELL) / 2 });
+    }
+  }
+  return solids;
 }
 
 /** Which part of the structure a point is over (for the HUD). */

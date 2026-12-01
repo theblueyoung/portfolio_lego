@@ -9,7 +9,7 @@ import CharacterModel, { type Motion } from "./CharacterModel";
 import { getLayout, zoneAt, type Zone } from "./typography";
 import type { Steer } from "./PointerInput";
 
-export type Mode = "SEATED" | "EXPLORE" | "HANGING";
+export type Mode = "SEATED" | "EXPLORE" | "HANGING" | "CLIMBING";
 
 const WALK = 4.2;
 const RUN = 7.5;
@@ -33,6 +33,17 @@ const LEDGE = {
   cooldown: 0.7, // no re-grab right after letting go
 };
 
+/** Wall climbing on the letters: walk into a letter's wall and keep pushing to climb it. */
+const CLIMB = {
+  speed: 1.7, // metres per second up the wall
+  reach: 0.22, // how far past the capsule we look for a wall
+  offset: RADIUS + 0.04, // capsule centre's distance from the wall while climbing
+  minWall: 0.9, // only walls at least this tall above the feet (anything lower is a step)
+  cling: 3, // seconds of holding still on the wall before slipping off
+  cooldown: 0.45, // no re-grab right after leaving a wall
+};
+const JUMP_GAP = 0.2; // seconds between jumps: one clean hop per press, never a chain from the same contact
+
 const damp = (k: number, dt: number) => 1 - Math.exp(-k * dt);
 const smooth = (t: number, a: number, b: number) => THREE.MathUtils.smoothstep(t, a, b);
 
@@ -53,23 +64,28 @@ type Props = {
   onZone: (zone: Zone) => void;
   onMode: (mode: Mode) => void;
   onFall: () => void;
+  lamp: boolean; // headlamp on (night mode)
 };
 
-export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode, onFall }: Props) {
+export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode, onFall, lamp }: Props) {
   const body = useRef<RapierRigidBody>(null);
   const visual = useRef<THREE.Group>(null);
   const [, getKeys] = useKeyboardControls();
   const { world, rapier } = useRapier();
   const seat = useMemo(() => getLayout().seat, []);
   const ray = useMemo(() => new rapier.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 }), [rapier]);
+  const side = useMemo(() => new rapier.Ray({ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }), [rapier]);
+  const climb = useRef<{ n: THREE.Vector3; time: number } | null>(null);
+  const climbCooldown = useRef(0);
   const dir = useMemo(() => new THREE.Vector3(), []);
   const jumpHeld = useRef(false);
   const zone = useRef<Zone | null>(null);
   const mode = useRef<Mode>("SEATED");
-  const [hangHint, setHangHint] = useState(false);
+  const [hint, setHint] = useState<Mode | null>(null);
   const hang = useRef<Hang | null>(null);
   const lastGround = useRef({ valid: false, x: 0, z: 0, top: 0 });
   const grabCooldown = useRef(0);
+  const airTime = useRef(0); // seconds since the feet left the ground
   const motion = useRef<Motion>({
     speed: 0,
     runSpeed: RUN,
@@ -82,13 +98,16 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     idleTime: 0,
     atEdge: false,
     hang: false,
+    climbing: false,
+    climbPhase: 0,
+    flail: false,
     vanish: 0,
   });
 
   const setMode = (next: Mode) => {
     if (mode.current === next) return;
     onMode((mode.current = next));
-    setHangHint(next === "HANGING");
+    setHint(next === "HANGING" || next === "CLIMBING" ? next : null);
   };
 
   /** Downward ray from (x, y, z); distance to the first surface below, or null. */
@@ -100,6 +119,24 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     return hit ? hit.timeOfImpact : null;
   };
   const hasTop = (x: number, z: number, top: number) => probe(x, top + 0.3, z, 0.6) !== null;
+  /** Highest surface under (x, z) within 6 m above y: the top of a wall we're climbing. */
+  const topAbove = (x: number, z: number, y: number) => {
+    const d = probe(x, y + 6, z, 7);
+    return d === null ? null : y + 6 - d;
+  };
+  /** Horizontal ray toward (dx, dz): a climbable letter (one standing against a wall) within `length`, or null. */
+  const letterWall = (x: number, y: number, z: number, dx: number, dz: number, length: number) => {
+    side.origin.x = x;
+    side.origin.y = y;
+    side.origin.z = z;
+    side.dir.x = dx;
+    side.dir.y = 0;
+    side.dir.z = dz;
+    const hit = world.castRayAndGetNormal(side, length, true, undefined, undefined, undefined, body.current ?? undefined);
+    // letters lying on the floor are stepped or jumped onto, never climbed
+    if (!hit || !(hit.collider.parent()?.userData as { climbable?: boolean } | undefined)?.climbable) return null;
+    return { toi: hit.timeOfImpact, nx: hit.normal.x, ny: hit.normal.y, nz: hit.normal.z };
+  };
 
   /** Bisect between a point on the ledge and a point past it to find the edge. */
   const findEdge = (inX: number, inZ: number, outX: number, outZ: number, top: number) => {
@@ -118,9 +155,22 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     motion.current.hang = false;
   };
 
+  const endClimb = (b: RapierRigidBody) => {
+    b.setBodyType(rapier.RigidBodyType.Dynamic, true);
+    climb.current = null;
+    motion.current.climbing = false;
+    climbCooldown.current = CLIMB.cooldown;
+    setMode("EXPLORE");
+  };
+
   /** Back to the seated intro: position, velocity, pose and timers all cleared. */
   const respawn = (b: RapierRigidBody) => {
     if (hang.current) release(b);
+    if (climb.current) {
+      b.setBodyType(rapier.RigidBodyType.Dynamic, true);
+      climb.current = null;
+      motion.current.climbing = false;
+    }
     const [x, y, z] = seat.position;
     b.setTranslation({ x, y, z }, true);
     b.setLinvel({ x: 0, y: 0, z: 0 }, true);
@@ -160,10 +210,64 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     const jumpPressed = jump && !jumpHeld.current;
     jumpHeld.current = jump;
     grabCooldown.current -= dt;
+    climbCooldown.current -= dt;
 
     focus.current.set(p.x, p.y, p.z);
     const zn = zoneAt(p.x, p.y, p.z);
     if (zn !== zone.current) onZone((zone.current = zn));
+
+    // input direction on the ground (unit length, or zero)
+    dir.set(0, 0, 0);
+    if (forward) dir.add(FORWARD);
+    if (back) dir.sub(FORWARD);
+    if (right) dir.add(RIGHT);
+    if (left) dir.sub(RIGHT);
+    if (dir.lengthSq() === 0 && s.active) dir.set(s.x, 0, s.z); // hold-and-drag when no keys are down
+    const moving = dir.lengthSq() > 0;
+    if (moving) dir.normalize();
+
+    // ── climbing a letter wall: kinematic, moved up the face while the input pushes into it ──
+    const c = climb.current;
+    if (c) {
+      const toward = moving ? -(dir.x * c.n.x + dir.z * c.n.z) : 0;
+      if (jumpPressed) {
+        // kick off the wall
+        endClimb(b);
+        b.setLinvel({ x: c.n.x * 3.5, y: cosmic ? JUMP.cosmic * 0.7 : JUMP.earth * 0.7, z: c.n.z * 3.5 }, true);
+        m.jumpAge = 0;
+        return;
+      }
+      if (toward < -0.5) {
+        endClimb(b);
+        b.setLinvel({ x: c.n.x * 1.5, y: 0, z: c.n.z * 1.5 }, true);
+        return;
+      }
+      const hit = letterWall(p.x, p.y, p.z, -c.n.x, -c.n.z, CLIMB.offset + 0.3);
+      if (!hit) {
+        endClimb(b); // ran out of wall sideways
+        return;
+      }
+      const wx = p.x - c.n.x * hit.toi;
+      const wz = p.z - c.n.z * hit.toi;
+      if (Math.abs(hit.ny) < 0.35) c.n.set(hit.nx, 0, hit.nz).normalize();
+      const up = toward > 0.3;
+      c.time = up ? 0 : c.time + dt;
+      if (c.time > CLIMB.cling) {
+        endClimb(b);
+        return;
+      }
+      const y = p.y + (up ? CLIMB.speed * dt : 0);
+      if (up) m.climbPhase += CLIMB.speed * dt;
+      const top = topAbove(wx - c.n.x * 0.15, wz - c.n.z * 0.15, p.y);
+      if (top !== null && top - y < LEDGE.hangBelow + 0.05) {
+        // hands reach the top: pull up and over, the same move as climbing out of a ledge hang
+        climb.current = null;
+        m.climbing = false;
+        hang.current = { edge: new THREE.Vector3(wx, top, wz), out: c.n.clone(), time: 0, armed: true, climb: 0, from: new THREE.Vector3(p.x, p.y, p.z) };
+      } else b.setNextKinematicTranslation({ x: wx + c.n.x * CLIMB.offset, y, z: wz + c.n.z * CLIMB.offset });
+      Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, flail: false, cosmic });
+      return;
+    }
 
     // ── hanging from a ledge: gravity is paused (kinematic body) until we climb or let go ──
     const h = hang.current;
@@ -206,7 +310,7 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
       }
       if (hang.current) {
         m.hang = h.climb < 0.5;
-        Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, cosmic });
+        Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, flail: false, cosmic });
       }
       return;
     }
@@ -214,14 +318,6 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     const grounded = probe(p.x, p.y, p.z, FEET + 0.1) !== null;
     if (grounded) lastGround.current = { valid: true, x: p.x, z: p.z, top: p.y - FEET };
 
-    dir.set(0, 0, 0);
-    if (forward) dir.add(FORWARD);
-    if (back) dir.sub(FORWARD);
-    if (right) dir.add(RIGHT);
-    if (left) dir.sub(RIGHT);
-    if (dir.lengthSq() === 0 && s.active) dir.set(s.x, 0, s.z); // hold-and-drag when no keys are down
-    const moving = dir.lengthSq() > 0;
-    if (moving) dir.normalize().multiplyScalar(run ? RUN : WALK);
 
     // any move or jump stands the character up from the seat
     if (mode.current === "SEATED" && (moving || jump)) setMode("EXPLORE");
@@ -230,10 +326,34 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     const v = b.linvel();
     const k = damp(grounded ? 14 : 4, dt); // less steering in the air
     let vy = v.y;
-    const jumped = !seated && jumpPressed && grounded;
+    const jumped = !seated && jumpPressed && grounded && m.jumpAge > JUMP_GAP;
     if (jumped) vy = cosmic ? JUMP.cosmic : JUMP.earth;
     if (seated) b.setLinvel({ x: 0, y: Math.min(v.y, 0), z: 0 }, true);
-    else b.setLinvel({ x: v.x + (dir.x - v.x) * k, y: vy, z: v.z + (dir.z - v.z) * k }, true);
+    else {
+      const target = moving ? (run ? RUN : WALK) : 0;
+      b.setLinvel({ x: v.x + (dir.x * target - v.x) * k, y: vy, z: v.z + (dir.z * target - v.z) * k }, true);
+    }
+
+    // ── pushing into a letter's wall starts a climb ──
+    if (!seated && moving && climbCooldown.current <= 0 && visual.current) {
+      const hit = letterWall(p.x, p.y, p.z, dir.x, dir.z, RADIUS + CLIMB.reach);
+      if (hit && Math.abs(hit.ny) < 0.35 && -(dir.x * hit.nx + dir.z * hit.nz) > 0.6) {
+        const n = new THREE.Vector3(hit.nx, 0, hit.nz).normalize();
+        const wx = p.x + dir.x * hit.toi;
+        const wz = p.z + dir.z * hit.toi;
+        const top = topAbove(wx - n.x * 0.15, wz - n.z * 0.15, p.y);
+        if (top === null || top - (p.y - FEET) > CLIMB.minWall) {
+          b.setBodyType(rapier.RigidBodyType.KinematicPositionBased, true);
+          b.setLinvel({ x: 0, y: 0, z: 0 }, true);
+          climb.current = { n, time: 0 };
+          visual.current.rotation.y = Math.atan2(-n.x, -n.z); // face the wall
+          lastGround.current.valid = false;
+          m.climbing = true;
+          setMode("CLIMBING");
+          return;
+        }
+      }
+    }
 
     // ── ledge grab: falling just past an edge we stood on, or past one right in front of us ──
     if (!seated && !grounded && v.y < -0.5 && grabCooldown.current <= 0 && visual.current) {
@@ -286,6 +406,16 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
       visual.current.rotation.y = cur + diff * damp(12, dt);
     }
 
+    // losing balance: walking right up to a drop, or the first moments of a fall that wasn't a jump
+    airTime.current = grounded ? 0 : airTime.current + dt;
+    let teetering = false;
+    if (!seated && grounded && moving && visual.current) {
+      const yaw = visual.current.rotation.y;
+      teetering = probe(p.x + Math.sin(yaw) * EDGE_PROBE, p.y, p.z + Math.cos(yaw) * EDGE_PROBE, FEET + 0.5) === null;
+    }
+    const tumbling = !seated && !grounded && v.y < -0.5 && m.jumpAge > 0.6 && airTime.current < 1.1;
+    m.flail = teetering || tumbling;
+
     if (seated) {
       // hold the settled sit pose
       m.idleTime = 99;
@@ -323,12 +453,21 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
       <CapsuleCollider args={[HALF_HEIGHT, RADIUS]} friction={0} />
       {/* model's origin is at its feet; the collider's is at its center */}
       <group ref={visual} position={[0, -FEET, 0]}>
-        <CharacterModel motion={motion} />
+        <CharacterModel motion={motion} lamp={lamp} />
       </group>
-      {hangHint && (
+      {hint && (
         <Html position={[0, -1.1, 0]} center zIndexRange={[10, 0]} style={{ pointerEvents: "none" }}>
-          <p className="whitespace-nowrap border-b border-neutral-900 pb-1 font-[family-name:var(--font-geist-mono)] text-[11px] uppercase tracking-[0.18em] text-neutral-900">
-            W / Space <span className="text-neutral-500">Climb</span> · S <span className="text-neutral-500">Let go</span>
+          <p className="whitespace-nowrap border-b border-[color:var(--ink)] pb-1 font-[family-name:var(--font-geist-mono)] text-[11px] uppercase tracking-[0.18em] text-[color:var(--ink)]">
+            {hint === "HANGING" ? (
+              <>
+                W / Space <span className="text-[color:var(--ink-sub)]">Climb</span> · S <span className="text-[color:var(--ink-sub)]">Let go</span>
+              </>
+            ) : (
+              <>
+                Hold W <span className="text-[color:var(--ink-sub)]">Climb</span> · Space <span className="text-[color:var(--ink-sub)]">Jump off</span> · S{" "}
+                <span className="text-[color:var(--ink-sub)]">Let go</span>
+              </>
+            )}
           </p>
         </Html>
       )}

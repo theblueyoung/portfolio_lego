@@ -17,6 +17,9 @@ export type Motion = {
   idleTime: number; // seconds standing still on the ground
   atEdge: boolean; // a drop right in front of the feet
   hang: boolean; // gripping a ledge with both hands
+  climbing: boolean; // scaling a letter wall
+  climbPhase: number; // metres climbed: drives the hand-over-hand cycle
+  flail: boolean; // off balance at an edge or just dropping off one: arms windmill
   vanish: number; // 0 visible … 1 gone (falling into the void below the grid)
 };
 
@@ -43,7 +46,7 @@ const { damp } = THREE.MathUtils;
 
 type Pivot = MutableRefObject<THREE.Group>;
 
-export default function CharacterModel({ motion }: { motion: MutableRefObject<Motion> }) {
+export default function CharacterModel({ motion, lamp: lampOn = false }: { motion: MutableRefObject<Motion>; lamp?: boolean }) {
   const root = useRef<THREE.Group>(null!);
   const hips = useRef<THREE.Group>(null!);
   const torso = useRef<THREE.Group>(null!);
@@ -52,12 +55,18 @@ export default function CharacterModel({ motion }: { motion: MutableRefObject<Mo
   const armR = useRef<THREE.Group>(null!);
   const legL = useRef<THREE.Group>(null!);
   const legR = useRef<THREE.Group>(null!);
+  // second joints: elbows and knees bend inside the shoulder / hip pivots
+  const elbowL = useRef<THREE.Group>(null!);
+  const elbowR = useRef<THREE.Group>(null!);
+  const kneeL = useRef<THREE.Group>(null!);
+  const kneeR = useRef<THREE.Group>(null!);
   const pom = useRef<THREE.Mesh>(null!);
   const lamp = useRef<THREE.Group>(null!);
   const beam = useRef<THREE.SpotLight>(null!);
   const beamTarget = useRef<THREE.Object3D>(null!);
   const fill = useRef<THREE.PointLight>(null!);
-  const state = useRef({ phase: 0, walk: 0, air: 0, cosmicAir: 0, sit: 0, rest: 0, hang: 0 });
+  const lens = useRef<THREE.MeshStandardMaterial>(null!);
+  const state = useRef({ phase: 0, walk: 0, air: 0, cosmicAir: 0, sit: 0, rest: 0, hang: 0, climb: 0, flail: 0 });
   const materials = useRef<THREE.Material[]>([]);
   const shownAlpha = useRef(1);
 
@@ -113,33 +122,59 @@ export default function CharacterModel({ motion }: { motion: MutableRefObject<Mo
     s.hang = damp(s.hang, m.hang ? 1 : 0, m.hang ? 16 : 7, dt);
     const hg = s.hang;
     const swing2 = Math.sin(t * 1.6);
-    // base pose → sit → hang, in that order of priority
-    const pose = (base: number, sitV: number, hangV: number) => mix(mix(base, sitV, sit), hangV, hg);
+    // wall climb: hand over hand, the opposite knee drawn up with each reach
+    s.climb = damp(s.climb, m.climbing ? 1 : 0, m.climbing ? 14 : 8, dt);
+    const cl = s.climb;
+    const cp = m.climbPhase * 5.5;
+    const reachL = Math.sin(cp);
+    const reachR = -reachL;
+    // base pose → sit → hang → climb, in that order of priority
+    const pose = (base: number, sitV: number, hangV: number, climbV = hangV) => mix(mix(mix(base, sitV, sit), hangV, hg), climbV, cl);
+    const bentL = Math.max(0, -Math.cos(s.phase)); // the leg swinging through bends its knee
+    const bentR = Math.max(0, Math.cos(s.phase));
 
+    // hips (thighs): stride, tuck in the air, right angle when seated, alternate high steps on the wall
     const armRaise = earthAir * (m.vy > 0 ? -2.3 : -1.3);
-    ease(legL, "x", pose(sw * swing - earthAir * 0.6 + s.cosmicAir * (0.3 * drift - 0.2), -1.3 + 0.2 * kick, 0.08 + 0.12 * swing2));
-    ease(legR, "x", pose(-sw * swing + earthAir * 0.4 + s.cosmicAir * (-0.3 * drift - 0.1), -1.3 - 0.2 * kick, -0.02 + 0.12 * swing2));
-    ease(armL, "x", pose(-sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2 + 1), 0.45, -2.85));
-    ease(armR, "x", pose(sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2), 0.45, -2.85));
-    ease(armL, "z", pose(0.08 + idle * 0.03 * breath + earthAir * 0.3 + s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3)), 0.3, 0.45));
-    ease(armR, "z", pose(-0.08 - idle * 0.03 * breath - earthAir * 0.3 - s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3 + 0.8)), -0.3, -0.45));
+    ease(legL, "x", pose(sw * swing - earthAir * (m.vy > 0 ? 0.9 : 0.5) + s.cosmicAir * (0.3 * drift - 0.3), -1.45 + 0.08 * kick, 0.1 + 0.12 * swing2, -0.75 - 0.55 * Math.max(reachR, 0)), 16);
+    ease(legR, "x", pose(-sw * swing - earthAir * (m.vy > 0 ? 0.4 : 0.3) + s.cosmicAir * (-0.3 * drift - 0.2), -1.45 - 0.08 * kick, -0.05 + 0.12 * swing2, -0.75 - 0.55 * Math.max(reachL, 0)), 16);
+    // knees: bend on the swing-through, fold in the air, hang at 90° over an edge, kick a little, push off the wall
+    ease(kneeL, "x", pose(0.12 + 0.9 * bentL * swing + earthAir * (m.vy > 0 ? 1.2 : 0.5) + s.cosmicAir * (0.6 + 0.2 * drift), 1.5 + 0.28 * kick, 0.45 + 0.1 * swing2, 1.0 + 0.7 * Math.max(reachR, 0)), 18);
+    ease(kneeR, "x", pose(0.12 + 0.9 * bentR * swing + earthAir * (m.vy > 0 ? 0.6 : 0.35) + s.cosmicAir * (0.5 - 0.2 * drift), 1.5 - 0.28 * kick, 0.3 - 0.1 * swing2, 1.0 + 0.7 * Math.max(reachL, 0)), 18);
+
+    // shoulders: counter-swing, raise for jumps, rest on the seat, reach up for the ledge, alternate up the wall
+    // off balance at an edge: arms windmill fast and unevenly, elbows snapping in and out (hang/climb win over it)
+    s.flail = damp(s.flail, m.flail && !m.hang && !m.climbing ? 1 : 0, m.flail ? 18 : 6, dt);
+    const fl = s.flail;
+    const panic = (v: number, flailV: number) => mix(v, flailV, fl);
+    const quick = 16 + 26 * fl; // joints follow the panic targets almost instantly
+    const nL = Math.sin(t * 17.3) + 0.6 * Math.sin(t * 29.1 + 1.3);
+    const nR = Math.sin(t * 15.7 + 2) + 0.6 * Math.sin(t * 31.7 + 0.4);
+
+    ease(armL, "x", panic(pose(-sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2 + 1), 0.45, -2.85, -2.3 - 0.55 * Math.max(reachL, 0)), -1.9 + 0.75 * nL), quick);
+    ease(armR, "x", panic(pose(sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2), 0.45, -2.85, -2.3 - 0.55 * Math.max(reachR, 0)), -1.7 + 0.75 * nR), quick);
+    ease(armL, "z", panic(pose(0.08 + idle * 0.03 * breath + earthAir * 0.3 + s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3)), 0.3, 0.45, 0.35), 1.1 + 0.35 * Math.sin(t * 23 + 0.7)), quick);
+    ease(armR, "z", panic(pose(-0.08 - idle * 0.03 * breath - earthAir * 0.3 - s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3 + 0.8)), -0.3, -0.45, -0.35), -1.1 - 0.35 * Math.sin(t * 21.3)), quick);
+    // elbows: a relaxed bend that deepens with stride, nearly straight when hanging, folded on the pulling arm
+    ease(elbowL, "x", panic(pose(-0.25 - 0.45 * stride * s.walk - earthAir * 0.5 - s.cosmicAir * 0.3, -0.35, -0.3 - 0.08 * swing2, -0.25 - 1.1 * Math.max(reachR, 0)), -0.85 - 0.65 * Math.abs(Math.sin(t * 25.7))), quick + 2);
+    ease(elbowR, "x", panic(pose(-0.25 - 0.45 * stride * s.walk - earthAir * 0.5 - s.cosmicAir * 0.3, -0.35, -0.3 + 0.08 * swing2, -0.25 - 1.1 * Math.max(reachL, 0)), -0.85 - 0.65 * Math.abs(Math.sin(t * 27.1 + 1))), quick + 2);
     // the chibi's short arms stretch a little to reach the ledge top
-    const reach = 1 + 0.45 * hg;
+    const reach = 1 + 0.4 * hg + 0.25 * cl;
     armL.current.scale.y = reach;
     armR.current.scale.y = reach;
 
-    ease(torso, "x", pose(0.22 * stride * s.walk + earthAir * (m.vy > 0 ? -0.08 : 0.1) + s.cosmicAir * 0.15 * Math.sin(t * 0.9), -0.1, 0.06), 10);
+    ease(torso, "x", pose(0.22 * stride * s.walk + earthAir * (m.vy > 0 ? -0.08 : 0.1) + s.cosmicAir * 0.15 * Math.sin(t * 0.9), -0.1, 0.06, 0.18), 10);
     ease(torso, "y", sw * 0.12 * s.walk, 10);
-    ease(torso, "z", mix(s.cosmicAir * 0.14 * Math.sin(t * 1.1), 0.05 * Math.sin(t * 1.6 + 0.6), hg), 6);
+    ease(torso, "z", panic(mix(mix(s.cosmicAir * 0.14 * Math.sin(t * 1.1), 0.05 * Math.sin(t * 1.6 + 0.6), hg), 0.12 * reachL, cl), 0.14 * Math.sin(t * 11)), 8 + 10 * fl);
     // sitting: look down at the drop; resting: glance around; hanging: look up at the hands
-    ease(head, "x", pose(-0.12 * stride * s.walk + idle * 0.03 * breath, 0.2 + 0.05 * Math.sin(t * 0.7), -0.25), 10);
+    ease(head, "x", panic(pose(-0.12 * stride * s.walk + idle * 0.03 * breath, 0.2 + 0.05 * Math.sin(t * 0.7), -0.25, -0.35), 0.28 + 0.06 * Math.sin(t * 19)), 10);
     ease(head, "y", mix(s.rest * 0.5 * Math.sin(t * 0.55) + sit * 0.3 * Math.sin(t * 0.35), 0, hg), 4);
     ease(head, "z", s.cosmicAir * 0.12 * Math.sin(t * 0.8 + 0.5) + sit * 0.06 * Math.sin(t * 0.9), 6);
 
     hips.current.position.y = HIP_Y + Math.abs(Math.cos(s.phase)) * 0.045 * s.walk + idle * 0.008 * breath;
     torso.current.scale.y = 1 + idle * 0.018 * breath;
     // drop the seat onto the surface and slide it toward the edge so the legs hang over
-    root.current.position.set(0, -0.3 * sit, 0.28 * sit);
+    // (on the wall: lean in so hands and knees touch it)
+    root.current.position.set(0, -0.3 * sit, 0.28 * sit + 0.08 * cl);
 
     // squash on takeoff/landing, stretch on the way up (volume-preserving)
     const j = m.jumpAge;
@@ -166,8 +201,10 @@ export default function CharacterModel({ motion }: { motion: MutableRefObject<Mo
     }
 
     pom.current.scale.setScalar(1 + 0.12 * Math.sin(t * 2.6));
-    beam.current.intensity = LAMP.intensity * (1 - m.vanish);
-    fill.current.intensity = 1.2 * (1 - m.vanish);
+    // the headlamp is a night thing; by day the studio light is enough
+    beam.current.intensity = lampOn ? LAMP.intensity * (1 - m.vanish) : 0;
+    fill.current.intensity = (lampOn ? 1.2 : 0) * (1 - m.vanish);
+    lens.current.emissiveIntensity = lampOn ? 3 : 0;
   });
 
   const mat = (color: string, roughness = 0.55) => <meshStandardMaterial color={color} roughness={roughness} />;
@@ -175,16 +212,26 @@ export default function CharacterModel({ motion }: { motion: MutableRefObject<Mo
   return (
     <group ref={root}>
       <group ref={hips} position={[0, HIP_Y, 0]}>
-        {[legL, legR].map((leg, i) => (
+        {/* legs: hip pivot → thigh → knee pivot → shin and shoe */}
+        {[
+          [legL, kneeL],
+          [legR, kneeR],
+        ].map(([leg, knee], i) => (
           <group key={i} ref={leg} position={[i ? -0.085 : 0.085, 0, 0]}>
-            <mesh position={[0, -0.16, 0]}>
-              <capsuleGeometry args={[0.06, 0.16, 6, 12]} />
+            <mesh position={[0, -0.075, 0]}>
+              <capsuleGeometry args={[0.06, 0.06, 6, 12]} />
               {mat(COLOR.cream)}
             </mesh>
-            <mesh position={[0, -0.29, 0.03]} scale={[1, 0.75, 1.4]}>
-              <sphereGeometry args={[0.07, 16, 12]} />
-              {mat(COLOR.cobalt, 0.4)}
-            </mesh>
+            <group ref={knee} position={[0, -0.15, 0]}>
+              <mesh position={[0, -0.05, 0]}>
+                <capsuleGeometry args={[0.055, 0.06, 6, 12]} />
+                {mat(COLOR.cream)}
+              </mesh>
+              <mesh position={[0, -0.14, 0.03]} scale={[1, 0.75, 1.4]}>
+                <sphereGeometry args={[0.07, 16, 12]} />
+                {mat(COLOR.cobalt, 0.4)}
+              </mesh>
+            </group>
           </group>
         ))}
 
@@ -217,16 +264,26 @@ export default function CharacterModel({ motion }: { motion: MutableRefObject<Mo
             {mat(COLOR.cobalt, 0.7)}
           </mesh>
 
-          {[armL, armR].map((arm, i) => (
+          {/* arms: shoulder pivot → upper arm → elbow pivot → forearm and hand */}
+          {[
+            [armL, elbowL],
+            [armR, elbowR],
+          ].map(([arm, elbow], i) => (
             <group key={i} ref={arm} position={[i ? -0.17 : 0.17, 0.33, 0]}>
-              <mesh position={[0, -0.11, 0]}>
-                <capsuleGeometry args={[0.045, 0.14, 6, 12]} />
+              <mesh position={[0, -0.055, 0]}>
+                <capsuleGeometry args={[0.045, 0.05, 6, 12]} />
                 {mat(COLOR.ivory, 0.6)}
               </mesh>
-              <mesh position={[0, -0.24, 0]}>
-                <sphereGeometry args={[0.05, 12, 10]} />
-                {mat(COLOR.skin)}
-              </mesh>
+              <group ref={elbow} position={[0, -0.115, 0]}>
+                <mesh position={[0, -0.045, 0]}>
+                  <capsuleGeometry args={[0.042, 0.05, 6, 12]} />
+                  {mat(COLOR.ivory, 0.6)}
+                </mesh>
+                <mesh position={[0, -0.125, 0]}>
+                  <sphereGeometry args={[0.05, 12, 10]} />
+                  {mat(COLOR.skin)}
+                </mesh>
+              </group>
             </group>
           ))}
 
@@ -260,7 +317,7 @@ export default function CharacterModel({ motion }: { motion: MutableRefObject<Mo
               </mesh>
               <mesh position={[0, 0, 0.027]} rotation-x={Math.PI / 2}>
                 <cylinderGeometry args={[0.022, 0.022, 0.006, 20]} />
-                <meshStandardMaterial color={COLOR.beam} emissive={COLOR.beam} emissiveIntensity={3} toneMapped={false} />
+                <meshStandardMaterial ref={lens} color={COLOR.beam} emissive={COLOR.beam} emissiveIntensity={3} toneMapped={false} />
               </mesh>
             </group>
             <spotLight

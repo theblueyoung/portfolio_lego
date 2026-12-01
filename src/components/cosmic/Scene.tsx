@@ -11,10 +11,14 @@ import GroundContact from "./GroundContact";
 import Player, { type Mode } from "./Player";
 import PointerInput, { type CompassRefs, type Steer } from "./PointerInput";
 import CameraRig from "./CameraRig";
-import { getLayout, TONE, type Zone } from "./typography";
+import { getLayout, PALETTE, type Theme, type Zone } from "./typography";
 
 export const GRAVITY = { earth: -20, cosmic: -3.5 };
-const BACKGROUND = TONE.floor; // the floor is see-through (see Stage), so the background reads as the floor
+/** Light per mood: bright studio daylight, or a dim cool fill that lets the headlamp's pool of light read. */
+const LIGHT = {
+  DAY: { sky: "#f4f6fa", ground: "#b9bec6", fill: 0.75, key: 2.3, env: 0.4 },
+  NIGHT: { sky: "#aeb8c8", ground: "#0a0c10", fill: 0.35, key: 0.9, env: 0.18 },
+};
 
 // overhead studio panels, laid out as a 3×4 skylight grid so the satin letter tops pick up soft mullions
 const PANELS = Array.from({ length: 12 }, (_, i) => [((i % 4) - 1.5) * 9, 26, (Math.floor(i / 4) - 1) * 9] as const);
@@ -34,9 +38,13 @@ type Props = {
   onZone: (zone: Zone) => void;
   onMode: (mode: Mode) => void;
   onFall: () => void;
+  theme: Theme;
 };
 
-export default function Scene({ cosmic, resetKey, steer, compass, onZone, onMode, onFall }: Props) {
+export default function Scene({ cosmic, resetKey, steer, compass, onZone, onMode, onFall, theme }: Props) {
+  // the floor is see-through (see Stage), so the background reads as the floor
+  const background = PALETTE[theme].floor;
+  const light = LIGHT[theme];
   const focus = useRef(new THREE.Vector3(...getLayout().seat.position));
   const lightTarget = useMemo(() => new THREE.Object3D(), []);
   const center = useMemo(() => getLayout().center, []);
@@ -48,19 +56,18 @@ export default function Scene({ cosmic, resetKey, steer, compass, onZone, onMode
       dpr={[1, 2]}
       camera={{ position: [40, 30, 40], fov: 40, near: 0.1, far: 600 }}
     >
-      <color attach="background" args={[BACKGROUND]} />
+      <color attach="background" args={[background]} />
       {/* near/far follow the camera distance (CameraRig) */}
-      <fog attach="fog" args={[BACKGROUND, 60, 200]} />
+      <fog attach="fog" args={[background, 60, 200]} />
 
-      {/* dim cool fill: the space stays dark so the headlamp's pool of light reads */}
-      <hemisphereLight args={["#aeb8c8", "#0a0c10", 0.35]} />
+      <hemisphereLight args={[light.sky, light.ground, light.fill]} />
       <primitive object={lightTarget} position={center} />
       <directionalLight
         castShadow
         target={lightTarget}
         // from the front-left diagonal: shadows fall back-right across the tops, where the camera sees them
         position={[center.x - 45, 80, center.z + 35]}
-        intensity={0.9}
+        intensity={light.key}
         shadow-mapSize={[4096, 4096]}
         shadow-bias={-0.0004}
         shadow-normalBias={0.04}
@@ -72,7 +79,7 @@ export default function Scene({ cosmic, resetKey, steer, compass, onZone, onMode
       />
 
       {/* local studio environment for the satin letter-top reflections: no HDR download */}
-      <Environment resolution={512} frames={1} environmentIntensity={0.18}>
+      <Environment resolution={512} frames={1} environmentIntensity={light.env}>
         <color attach="background" args={["#d9d9d9"]} />
         {PANELS.map((p, i) => (
           <Lightformer key={i} form="rect" intensity={3} position={p} rotation-x={Math.PI / 2} scale={PANEL_SIZE} />
@@ -86,12 +93,12 @@ export default function Scene({ cosmic, resetKey, steer, compass, onZone, onMode
 
       <Suspense fallback={null}>
         <Physics gravity={[0, cosmic ? GRAVITY.cosmic : GRAVITY.earth, 0]}>
-          <Stage />
-          <TypeArchitecture />
-          <Player cosmic={cosmic} resetKey={resetKey} focus={focus} steer={steer} onZone={onZone} onMode={onMode} onFall={onFall} />
+          <Stage theme={theme} />
+          <TypeArchitecture theme={theme} />
+          <Player cosmic={cosmic} resetKey={resetKey} focus={focus} steer={steer} onZone={onZone} onMode={onMode} onFall={onFall} lamp={theme === "NIGHT"} />
         </Physics>
-        <GroundContact />
-        <CameraRig focus={focus} />
+        <GroundContact theme={theme} />
+        <CameraRig focus={focus} resetKey={resetKey} />
         <PointerInput steer={steer} focus={focus} compass={compass} />
       </Suspense>
     </Canvas>

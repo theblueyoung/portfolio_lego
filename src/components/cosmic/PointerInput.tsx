@@ -42,8 +42,6 @@ export default function PointerInput({
       const r = el.getBoundingClientRect();
       tmp.ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
       s.over = true;
-      const root = compass.root.current;
-      if (root) root.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
     };
     const down = (e: PointerEvent) => {
       if (e.button !== 0) return;
@@ -60,26 +58,22 @@ export default function PointerInput({
       s.over = false;
       up();
     };
-    el.style.cursor = "none"; // the cube compass replaces the system cursor over the scene
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerdown", down);
     el.addEventListener("pointerup", up);
     el.addEventListener("pointercancel", up);
     el.addEventListener("pointerleave", leave);
     return () => {
-      el.style.cursor = "";
       el.removeEventListener("pointermove", move);
       el.removeEventListener("pointerdown", down);
       el.removeEventListener("pointerup", up);
       el.removeEventListener("pointercancel", up);
       el.removeEventListener("pointerleave", leave);
     };
-  }, [gl, steer, compass, tmp]);
+  }, [gl, steer, tmp]);
 
   useFrame(() => {
     const s = steer.current;
-    const root = compass.root.current;
-    if (root) root.style.opacity = s.over ? "1" : "0";
     if (!s.over) return void (s.active = false);
 
     // project the pointer onto the ground plane at the character's feet
