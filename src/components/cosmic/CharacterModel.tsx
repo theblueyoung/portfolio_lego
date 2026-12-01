@@ -19,7 +19,7 @@ export type Motion = {
   hang: boolean; // gripping a ledge with both hands
   climbing: boolean; // scaling a letter wall
   climbPhase: number; // metres climbed: drives the hand-over-hand cycle
-  flail: boolean; // off balance at an edge or just dropping off one: arms windmill
+  balance: boolean; // teetering on the brink of a drop: small, tense balancing
   vanish: number; // 0 visible … 1 gone (falling into the void below the grid)
 };
 
@@ -66,7 +66,7 @@ export default function CharacterModel({ motion, lamp: lampOn = false }: { motio
   const beamTarget = useRef<THREE.Object3D>(null!);
   const fill = useRef<THREE.PointLight>(null!);
   const lens = useRef<THREE.MeshStandardMaterial>(null!);
-  const state = useRef({ phase: 0, walk: 0, air: 0, cosmicAir: 0, sit: 0, rest: 0, hang: 0, climb: 0, flail: 0 });
+  const state = useRef({ phase: 0, walk: 0, air: 0, cosmicAir: 0, sit: 0, rest: 0, hang: 0, climb: 0, balance: 0 });
   const materials = useRef<THREE.Material[]>([]);
   const shownAlpha = useRef(1);
 
@@ -133,40 +133,45 @@ export default function CharacterModel({ motion, lamp: lampOn = false }: { motio
     const bentL = Math.max(0, -Math.cos(s.phase)); // the leg swinging through bends its knee
     const bentR = Math.max(0, Math.cos(s.phase));
 
+    // balancing on the brink: arms out to the sides making small quick corrections, weight on one leg while the
+    // other floats back with a bent knee, torso swaying a little over the support foot (hang/climb win over it)
+    s.balance = damp(s.balance, m.balance && !m.hang && !m.climbing ? 1 : 0, m.balance ? 10 : 6, dt);
+    const fl = s.balance;
+    const panic = (v: number, balanceV: number) => mix(v, balanceV, fl);
+    const quick = 16 + 8 * fl;
+    // two uneven tremors per arm: small amplitude, never in sync
+    const nL = 0.6 * Math.sin(t * 9.3) + 0.4 * Math.sin(t * 15.1 + 1.3);
+    const nR = 0.6 * Math.sin(t * 8.7 + 2) + 0.4 * Math.sin(t * 16.3 + 0.4);
+    const sway = Math.sin(t * 3.1) + 0.35 * Math.sin(t * 7.7 + 0.5); // slow lean over the support foot
+
     // hips (thighs): stride, tuck in the air, right angle when seated, alternate high steps on the wall
     const armRaise = earthAir * (m.vy > 0 ? -2.3 : -1.3);
-    ease(legL, "x", pose(sw * swing - earthAir * (m.vy > 0 ? 0.9 : 0.5) + s.cosmicAir * (0.3 * drift - 0.3), -1.45 + 0.08 * kick, 0.1 + 0.12 * swing2, -0.75 - 0.55 * Math.max(reachR, 0)), 16);
-    ease(legR, "x", pose(-sw * swing - earthAir * (m.vy > 0 ? 0.4 : 0.3) + s.cosmicAir * (-0.3 * drift - 0.2), -1.45 - 0.08 * kick, -0.05 + 0.12 * swing2, -0.75 - 0.55 * Math.max(reachL, 0)), 16);
+    ease(legL, "x", panic(pose(sw * swing - earthAir * (m.vy > 0 ? 0.9 : 0.5) + s.cosmicAir * (0.3 * drift - 0.3), -1.45 + 0.08 * kick, 0.1 + 0.12 * swing2, -0.75 - 0.55 * Math.max(reachR, 0)), 0.38 + 0.08 * sway), 16);
+    ease(legR, "x", panic(pose(-sw * swing - earthAir * (m.vy > 0 ? 0.4 : 0.3) + s.cosmicAir * (-0.3 * drift - 0.2), -1.45 - 0.08 * kick, -0.05 + 0.12 * swing2, -0.75 - 0.55 * Math.max(reachL, 0)), -0.04), 16);
+    // the free leg also drifts out to the side as a counterweight
+    ease(legL, "z", fl * (0.14 + 0.05 * sway), 10);
     // knees: bend on the swing-through, fold in the air, hang at 90° over an edge, kick a little, push off the wall
-    ease(kneeL, "x", pose(0.12 + 0.9 * bentL * swing + earthAir * (m.vy > 0 ? 1.2 : 0.5) + s.cosmicAir * (0.6 + 0.2 * drift), 1.5 + 0.28 * kick, 0.45 + 0.1 * swing2, 1.0 + 0.7 * Math.max(reachR, 0)), 18);
-    ease(kneeR, "x", pose(0.12 + 0.9 * bentR * swing + earthAir * (m.vy > 0 ? 0.6 : 0.35) + s.cosmicAir * (0.5 - 0.2 * drift), 1.5 - 0.28 * kick, 0.3 - 0.1 * swing2, 1.0 + 0.7 * Math.max(reachL, 0)), 18);
+    ease(kneeL, "x", panic(pose(0.12 + 0.9 * bentL * swing + earthAir * (m.vy > 0 ? 1.2 : 0.5) + s.cosmicAir * (0.6 + 0.2 * drift), 1.5 + 0.28 * kick, 0.45 + 0.1 * swing2, 1.0 + 0.7 * Math.max(reachR, 0)), 0.7 + 0.12 * nL), 18);
+    ease(kneeR, "x", panic(pose(0.12 + 0.9 * bentR * swing + earthAir * (m.vy > 0 ? 0.6 : 0.35) + s.cosmicAir * (0.5 - 0.2 * drift), 1.5 - 0.28 * kick, 0.3 - 0.1 * swing2, 1.0 + 0.7 * Math.max(reachL, 0)), 0.1 + 0.05 * sway), 18);
 
     // shoulders: counter-swing, raise for jumps, rest on the seat, reach up for the ledge, alternate up the wall
-    // off balance at an edge: arms windmill fast and unevenly, elbows snapping in and out (hang/climb win over it)
-    s.flail = damp(s.flail, m.flail && !m.hang && !m.climbing ? 1 : 0, m.flail ? 18 : 6, dt);
-    const fl = s.flail;
-    const panic = (v: number, flailV: number) => mix(v, flailV, fl);
-    const quick = 16 + 26 * fl; // joints follow the panic targets almost instantly
-    const nL = Math.sin(t * 17.3) + 0.6 * Math.sin(t * 29.1 + 1.3);
-    const nR = Math.sin(t * 15.7 + 2) + 0.6 * Math.sin(t * 31.7 + 0.4);
-
-    ease(armL, "x", panic(pose(-sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2 + 1), 0.45, -2.85, -2.3 - 0.55 * Math.max(reachL, 0)), -1.9 + 0.75 * nL), quick);
-    ease(armR, "x", panic(pose(sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2), 0.45, -2.85, -2.3 - 0.55 * Math.max(reachR, 0)), -1.7 + 0.75 * nR), quick);
-    ease(armL, "z", panic(pose(0.08 + idle * 0.03 * breath + earthAir * 0.3 + s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3)), 0.3, 0.45, 0.35), 1.1 + 0.35 * Math.sin(t * 23 + 0.7)), quick);
-    ease(armR, "z", panic(pose(-0.08 - idle * 0.03 * breath - earthAir * 0.3 - s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3 + 0.8)), -0.3, -0.45, -0.35), -1.1 - 0.35 * Math.sin(t * 21.3)), quick);
+    ease(armL, "x", panic(pose(-sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2 + 1), 0.45, -2.85, -2.3 - 0.55 * Math.max(reachL, 0)), -0.35 + 0.12 * nL), quick);
+    ease(armR, "x", panic(pose(sw * swing * 0.9 + armRaise + s.cosmicAir * 0.35 * Math.sin(t * 1.2), 0.45, -2.85, -2.3 - 0.55 * Math.max(reachR, 0)), -0.25 + 0.12 * nR), quick);
+    ease(armL, "z", panic(pose(0.08 + idle * 0.03 * breath + earthAir * 0.3 + s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3)), 0.3, 0.45, 0.35), 1.15 + 0.1 * nR - 0.12 * sway), quick);
+    ease(armR, "z", panic(pose(-0.08 - idle * 0.03 * breath - earthAir * 0.3 - s.cosmicAir * (1 + 0.3 * Math.sin(t * 1.3 + 0.8)), -0.3, -0.45, -0.35), -1.15 - 0.1 * nL - 0.12 * sway), quick);
     // elbows: a relaxed bend that deepens with stride, nearly straight when hanging, folded on the pulling arm
-    ease(elbowL, "x", panic(pose(-0.25 - 0.45 * stride * s.walk - earthAir * 0.5 - s.cosmicAir * 0.3, -0.35, -0.3 - 0.08 * swing2, -0.25 - 1.1 * Math.max(reachR, 0)), -0.85 - 0.65 * Math.abs(Math.sin(t * 25.7))), quick + 2);
-    ease(elbowR, "x", panic(pose(-0.25 - 0.45 * stride * s.walk - earthAir * 0.5 - s.cosmicAir * 0.3, -0.35, -0.3 + 0.08 * swing2, -0.25 - 1.1 * Math.max(reachL, 0)), -0.85 - 0.65 * Math.abs(Math.sin(t * 27.1 + 1))), quick + 2);
+    ease(elbowL, "x", panic(pose(-0.25 - 0.45 * stride * s.walk - earthAir * 0.5 - s.cosmicAir * 0.3, -0.35, -0.3 - 0.08 * swing2, -0.25 - 1.1 * Math.max(reachR, 0)), -0.35 - 0.12 * Math.abs(nL)), quick + 2);
+    ease(elbowR, "x", panic(pose(-0.25 - 0.45 * stride * s.walk - earthAir * 0.5 - s.cosmicAir * 0.3, -0.35, -0.3 + 0.08 * swing2, -0.25 - 1.1 * Math.max(reachL, 0)), -0.35 - 0.12 * Math.abs(nR)), quick + 2);
     // the chibi's short arms stretch a little to reach the ledge top
     const reach = 1 + 0.4 * hg + 0.25 * cl;
     armL.current.scale.y = reach;
     armR.current.scale.y = reach;
 
-    ease(torso, "x", pose(0.22 * stride * s.walk + earthAir * (m.vy > 0 ? -0.08 : 0.1) + s.cosmicAir * 0.15 * Math.sin(t * 0.9), -0.1, 0.06, 0.18), 10);
+    ease(torso, "x", panic(pose(0.22 * stride * s.walk + earthAir * (m.vy > 0 ? -0.08 : 0.1) + s.cosmicAir * 0.15 * Math.sin(t * 0.9), -0.1, 0.06, 0.18), -0.08), 10);
     ease(torso, "y", sw * 0.12 * s.walk, 10);
-    ease(torso, "z", panic(mix(mix(s.cosmicAir * 0.14 * Math.sin(t * 1.1), 0.05 * Math.sin(t * 1.6 + 0.6), hg), 0.12 * reachL, cl), 0.14 * Math.sin(t * 11)), 8 + 10 * fl);
+    ease(torso, "z", panic(mix(mix(s.cosmicAir * 0.14 * Math.sin(t * 1.1), 0.05 * Math.sin(t * 1.6 + 0.6), hg), 0.12 * reachL, cl), 0.07 * sway), 8 + 4 * fl);
     // sitting: look down at the drop; resting: glance around; hanging: look up at the hands
-    ease(head, "x", panic(pose(-0.12 * stride * s.walk + idle * 0.03 * breath, 0.2 + 0.05 * Math.sin(t * 0.7), -0.25, -0.35), 0.28 + 0.06 * Math.sin(t * 19)), 10);
+    ease(head, "x", panic(pose(-0.12 * stride * s.walk + idle * 0.03 * breath, 0.2 + 0.05 * Math.sin(t * 0.7), -0.25, -0.35), 0.32 + 0.03 * Math.sin(t * 6.1)), 10);
     ease(head, "y", mix(s.rest * 0.5 * Math.sin(t * 0.55) + sit * 0.3 * Math.sin(t * 0.35), 0, hg), 4);
     ease(head, "z", s.cosmicAir * 0.12 * Math.sin(t * 0.8 + 0.5) + sit * 0.06 * Math.sin(t * 0.9), 6);
 

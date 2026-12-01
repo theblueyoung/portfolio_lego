@@ -42,6 +42,13 @@ const CLIMB = {
   cling: 3, // seconds of holding still on the wall before slipping off
   cooldown: 0.45, // no re-grab right after leaving a wall
 };
+/** Edge balance: walking up to a drop stops at the brink instead of stepping straight off. */
+const BALANCE = {
+  probe: 0.5, // look this far ahead of the capsule centre for the drop (toes about 0.15 from the edge)
+  hold: 0.7, // seconds of pushing outward before the character steps off
+  linger: 1.4, // seconds of teetering with no input before it settles into a normal stand
+  cooldown: 0.6, // after stepping off, don't catch the same edge again
+};
 const JUMP_GAP = 0.2; // seconds between jumps: one clean hop per press, never a chain from the same contact
 
 const damp = (k: number, dt: number) => 1 - Math.exp(-k * dt);
@@ -85,7 +92,9 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
   const hang = useRef<Hang | null>(null);
   const lastGround = useRef({ valid: false, x: 0, z: 0, top: 0 });
   const grabCooldown = useRef(0);
-  const airTime = useRef(0); // seconds since the feet left the ground
+  // edge balance: `out` points over the drop; `push` = seconds spent pushing that way, `idle` = seconds without input
+  const balance = useRef<{ out: THREE.Vector3; push: number; idle: number } | null>(null);
+  const balanceCooldown = useRef(0);
   const motion = useRef<Motion>({
     speed: 0,
     runSpeed: RUN,
@@ -100,7 +109,7 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     hang: false,
     climbing: false,
     climbPhase: 0,
-    flail: false,
+    balance: false,
     vanish: 0,
   });
 
@@ -177,6 +186,7 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     if (visual.current) visual.current.rotation.y = seat.yaw;
     lastGround.current.valid = false;
     grabCooldown.current = 0;
+    balance.current = null;
     jumpHeld.current = false;
     Object.assign(motion.current, { speed: 0, vy: 0, jumpAge: 9, landAge: 9, idleTime: 0 });
     mode.current = "EXPLORE"; // force the notification below
@@ -265,7 +275,7 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
         m.climbing = false;
         hang.current = { edge: new THREE.Vector3(wx, top, wz), out: c.n.clone(), time: 0, armed: true, climb: 0, from: new THREE.Vector3(p.x, p.y, p.z) };
       } else b.setNextKinematicTranslation({ x: wx + c.n.x * CLIMB.offset, y, z: wz + c.n.z * CLIMB.offset });
-      Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, flail: false, cosmic });
+      Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, balance: false, cosmic });
       return;
     }
 
@@ -310,7 +320,7 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
       }
       if (hang.current) {
         m.hang = h.climb < 0.5;
-        Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, flail: false, cosmic });
+        Object.assign(m, { speed: 0, grounded: true, vy: 0, idleTime: 0, atEdge: false, balance: false, cosmic });
       }
       return;
     }
@@ -323,7 +333,37 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     if (mode.current === "SEATED" && (moving || jump)) setMode("EXPLORE");
     const seated = mode.current === "SEATED";
 
+    // ── edge balance: walk up to a drop and stop on the brink; steer inward to walk on, keep pushing to step off ──
+    balanceCooldown.current -= dt;
+    if (!grounded || seated) balance.current = null;
+    else if (!balance.current && moving && balanceCooldown.current <= 0) {
+      const drop = probe(p.x + dir.x * BALANCE.probe, p.y, p.z + dir.z * BALANCE.probe, FEET + 0.5) === null;
+      if (drop) balance.current = { out: dir.clone(), push: 0, idle: 0 };
+    }
+    const bal = balance.current;
+    if (bal) {
+      const along = moving ? dir.x * bal.out.x + dir.z * bal.out.z : 0;
+      if (moving && along < 0.3) balance.current = null; // steered back inward (or along the edge): balance regained
+      else if (moving) {
+        bal.push += dt;
+        bal.idle = 0;
+        if (bal.push > BALANCE.hold) {
+          // kept leaning out past the limit: let the step happen (ledge grab or fall takes over)
+          balance.current = null;
+          balanceCooldown.current = BALANCE.cooldown;
+        }
+      } else if ((bal.idle += dt) > BALANCE.linger) balance.current = null;
+    }
+    m.balance = balance.current !== null;
+
     const v = b.linvel();
+    if (balance.current) {
+      // pinned at the brink: no velocity over the edge
+      const o = balance.current.out;
+      const over = Math.max(v.x * o.x + v.z * o.z, 0);
+      v.x -= o.x * over;
+      v.z -= o.z * over;
+    }
     const k = damp(grounded ? 14 : 4, dt); // less steering in the air
     let vy = v.y;
     const jumped = !seated && jumpPressed && grounded && m.jumpAge > JUMP_GAP;
@@ -331,7 +371,15 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
     if (seated) b.setLinvel({ x: 0, y: Math.min(v.y, 0), z: 0 }, true);
     else {
       const target = moving ? (run ? RUN : WALK) : 0;
-      b.setLinvel({ x: v.x + (dir.x * target - v.x) * k, y: vy, z: v.z + (dir.z * target - v.z) * k }, true);
+      let tx = dir.x * target;
+      let tz = dir.z * target;
+      if (balance.current) {
+        const o = balance.current.out;
+        const over = Math.max(tx * o.x + tz * o.z, 0);
+        tx -= o.x * over;
+        tz -= o.z * over;
+      }
+      b.setLinvel({ x: v.x + (tx - v.x) * k, y: vy, z: v.z + (tz - v.z) * k }, true);
     }
 
     // ── pushing into a letter's wall starts a climb ──
@@ -405,16 +453,6 @@ export default function Player({ cosmic, resetKey, focus, steer, onZone, onMode,
       const diff = Math.atan2(Math.sin(target - cur), Math.cos(target - cur));
       visual.current.rotation.y = cur + diff * damp(12, dt);
     }
-
-    // losing balance: walking right up to a drop, or the first moments of a fall that wasn't a jump
-    airTime.current = grounded ? 0 : airTime.current + dt;
-    let teetering = false;
-    if (!seated && grounded && moving && visual.current) {
-      const yaw = visual.current.rotation.y;
-      teetering = probe(p.x + Math.sin(yaw) * EDGE_PROBE, p.y, p.z + Math.cos(yaw) * EDGE_PROBE, FEET + 0.5) === null;
-    }
-    const tumbling = !seated && !grounded && v.y < -0.5 && m.jumpAge > 0.6 && airTime.current < 1.1;
-    m.flail = teetering || tumbling;
 
     if (seated) {
       // hold the settled sit pose
